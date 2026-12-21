@@ -1,5 +1,6 @@
 """Run with python -X utf8 test_workflow.py [-v]."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -16,10 +17,11 @@ class WorkflowTests(unittest.TestCase):
         self.root = self.cwd / "project store"
         self.root.mkdir()
         self.project = "alpha"
+        self.python_args = ()
 
-    def cli(self, *args, rev=None, reject=False):
+    def cli(self, *args, rev=None, reject=False, snapshot=True):
         command = [
-            sys.executable, "-X", "utf8", "-B", str(self.script),
+            sys.executable, "-X", "utf8", "-B", *self.python_args, str(self.script),
             "--root", str(self.root), "--project", self.project,
         ]
         if rev is not None:
@@ -39,6 +41,8 @@ class WorkflowTests(unittest.TestCase):
             data = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             self.fail(f"{exc}\n{detail}")
+        if not snapshot:
+            return data
         self.assertIsInstance(data, dict, detail)
         self.assertIs(type(data.get("rev")), int, detail)
         self.assertIn(data.get("status"), ("active", "paused", "done"), detail)
@@ -89,6 +93,165 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.last["tasks"][task_id]["state"], "review")
         self.write("pass", task_id, "独立复核通过")
         self.assertEqual(self.last["tasks"][task_id]["state"], "passed")
+
+    def watch_task(self):
+        self.start()
+        self.add("A")
+        key = self.cli("watch-plan", snapshot=False)["key"]
+        self.write("watch-on", "test-job", key)
+        return key
+
+    def advance_one_day(self):
+        # Shift only subsequent CLI processes, without sleeping or editing the ledger.
+        self.python_args = ("-c", """
+import datetime, runpy, sys, time
+class Tomorrow(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return super().now(tz) + datetime.timedelta(days=1)
+datetime.datetime = Tomorrow
+clock = time.time
+time.time = lambda: clock() + 86400
+runpy.run_path(sys.argv.pop(1), run_name="__main__")
+""")
+
+    def check_stopped(self, key):
+        self.assertFalse(self.check_stored()["watch"]["enabled"])
+        result = self.cli("wake", key, rev=self.last["rev"], snapshot=False)
+        self.assertEqual(result["wake"], "stopped")
+        self.assertEqual(self.check_stored()["tasks"], self.last["tasks"])
+
+    def test_watch_plan_is_private_read_only_and_project_specific(self):
+        self.start("--constraints", "内部限制")
+        self.add("A")
+        self.write("note", "未公开的交接内容")
+        plan = self.cli("watch-plan", snapshot=False)
+        self.assertTrue(plan["name"].strip())
+        self.assertTrue(plan["key"].strip())
+        self.assertEqual(plan["minutes"], 30)
+        prompt = plan["prompt"].replace("\\\\", "\\").replace("\\", "/")
+        for required in ("$team-lead", self.root.resolve().as_posix(), self.project):
+            self.assertIn(required, prompt)
+        for private in ("交付报告", "全部复核通过", "内部限制", "任务 A", "未公开的交接内容"):
+            self.assertNotIn(private, plan["prompt"])
+        self.check_stored()
+        self.project = "beta"
+        self.start()
+        other = self.cli("watch-plan", "--minutes", "15", snapshot=False)
+        self.assertNotEqual(other["key"], plan["key"])
+        self.assertEqual(other["minutes"], 15)
+        self.write("watch-on", "test-job", other["key"], "--minutes", "15")
+        expected = dict(enabled=True, id="test-job", key=other["key"], minutes=15)
+        for field, value in expected.items():
+            self.assertEqual(self.last["watch"][field], value)
+
+    def test_watch_dispatch_collect_and_finish_across_wakes(self):
+        key = self.watch_task()
+        self.write("wake", key)
+        self.assertEqual(self.last["wake"], "acquired")
+        self.assertEqual(self.last["next"]["action"], "dispatch")
+        self.expect(A="pending")
+        first = self.last["lease"]
+        self.assertIsInstance(first, str)
+        self.assertTrue(first)
+        self.write("--lease", first, "dispatch", "A")
+        self.write("--lease", first, "assign", "A", "test-worker")
+        self.write("--lease", first, "release")
+        self.reject("--lease", first, "note", "已释放")
+        self.write("note", "等待执行者提交")
+        self.advance_one_day()
+        self.write("wake", key)
+        self.assertEqual(self.last["wake"], "acquired")
+        self.assertEqual(self.last["next"]["action"], "check_running")
+        self.assertEqual(self.last["tasks"]["A"]["attempts"], 1)
+        second = self.last["lease"]
+        self.assertNotEqual(first, second)
+        self.reject("--lease", first, "submit", "A", "旧执行者迟交的结果")
+        self.write("--lease", second, "submit", "A", "报告及复查步骤")
+        self.write("--lease", second, "pass", "A", "复核通过")
+        self.assertEqual(self.last["next"]["action"], "verify_final")
+        self.write("--lease", second, "finish", "终验通过")
+        self.expect("done", A="passed")
+        self.check_stopped(key)
+
+    def test_competing_wakes_grant_one_private_lease(self):
+        key = self.watch_task()
+        rev = self.last["rev"]
+        for invalid in (None, rev - 1):
+            self.cli("wake", key, rev=invalid, reject=True)
+            self.check_stored()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            calls = [pool.submit(self.cli, "wake", key, rev=rev, snapshot=False)
+                     for _ in range(2)]
+            responses = [call.result() for call in calls]
+        results = {r["wake"]: r for r in responses}
+        self.assertEqual(set(results), {"acquired", "busy"})
+        token = results["acquired"]["lease"]
+        self.last = self.cli("status")
+        self.assertEqual(self.last["rev"], rev + 1)
+        self.assertNotIn(token, json.dumps(self.last))
+        self.expect(A="pending")
+        self.reject("dispatch", "A")
+        self.reject("release")
+        self.write("--lease", token, "note", "仍持有租约")
+        for output in (results["busy"], self.last, self.check_stored(),
+                       self.cli("history", snapshot=False), self.cli("list", snapshot=False)):
+            self.assertNotIn(token, json.dumps(output, ensure_ascii=False))
+
+    def test_expired_lease_cannot_write_or_release_successor(self):
+        key = self.watch_task()
+        self.write("wake", key)
+        old = self.last["lease"]
+        self.advance_one_day()
+        self.reject("--lease", old, "dispatch", "A")
+        self.write("wake", key)
+        self.assertEqual(self.last["wake"], "acquired")
+        self.assertNotEqual(self.last["lease"], old)
+        self.reject("--lease", old, "release")
+        self.write("--lease", self.last["lease"], "dispatch", "A")
+        self.expect(A="running")
+
+    def test_reschedule_keeps_cooldown_and_rejects_old_callbacks(self):
+        key = self.watch_task()
+        self.write("wake", key)
+        token = self.last["lease"]
+        self.write("--lease", token, "renew")
+        self.write("--lease", token, "release")
+        plan = self.cli("watch-plan", "--minutes", "60", snapshot=False)
+        self.assertEqual((plan["key"], plan["id"]), (key, "test-job"))
+        self.reject("watch-on", "duplicate", key)
+        self.write("watch-on", "test-job", key, "--minutes", "60")
+        self.assertEqual(self.last["watch"]["minutes"], 60)
+        early = self.cli("wake", key, rev=self.last["rev"], snapshot=False)
+        self.assertEqual(early["wake"], "early")
+        self.check_stored()
+        self.write("watch-off")
+        self.reject("watch-on", "test-job", key)
+        new_key = self.cli("watch-plan", snapshot=False)["key"]
+        self.write("watch-on", "test-job", new_key)
+        self.assertEqual(self.cli("wake", key, rev=self.last["rev"],
+                                  snapshot=False)["wake"], "stopped")
+        self.write("wake", new_key)
+        self.assertEqual(self.last["wake"], "acquired")
+        active = self.last["lease"]
+        self.write("watch-off")
+        self.reject("--lease", active, "dispatch")
+        self.check_stopped(new_key)
+
+    def test_watch_off_and_pause_stop_pending_work(self):
+        key = self.watch_task()
+        self.write("watch-off")
+        self.expect(A="pending")
+        self.check_stopped(key)
+        key = self.cli("watch-plan", snapshot=False)["key"]
+        self.write("watch-on", "another-job", key)
+        self.write("wake", key)
+        self.write("--lease", self.last["lease"], "pause", "等待确认")
+        self.expect("paused", A="pending")
+        self.check_stopped(key)
+        self.write("resume")
+        self.expect(A="pending")
+        self.check_stopped(key)
 
     def test_rework_then_finish(self):
         self.start("--retries", "1")
