@@ -1,15 +1,43 @@
-"""Run with python -X utf8 test_workflow.py [-v]."""
+"""Run directly or with python -X utf8 -m unittest discover -s tests."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 
+HUMAN = "表头标明了单位，读者能按示例复算总数"
+CHECKS = (
+    "开头解释了有效样本的含义",
+    "总数和分组之间有明确的加总关系",
+    "删去了重复的统计口径说明",
+    "摘要先给总数，再列各组明细",
+    "柱状图标注了各组数量和单位",
+    "示例给出了筛选和复算步骤",
+    "图例紧邻数据，无需来回翻页",
+)
+RETELL = (
+    "要确定本轮有多少有效样本",
+    "本轮共计三十份",
+    "两组各有十份和二十份",
+    "不含未提交的记录",
+    "按提交状态筛选后汇总两组",
+    "附录没有说明跨周记录归在哪一轮",
+)
+
+
+def reader_evidence(thread, checks=CHECKS, retell=RETELL):
+    return ("--checks", *checks, "--reader", thread, "--retell", *retell)
+
+
 class WorkflowTests(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1] / "scripts" / "lead.py"
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -19,7 +47,7 @@ class WorkflowTests(unittest.TestCase):
         self.project = "alpha"
         self.python_args = ()
 
-    def cli(self, *args, rev=None, reject=False, snapshot=True):
+    def cli(self, *args, rev=None, reject=False, snapshot=True, invalid_option=None):
         command = [
             sys.executable, "-X", "utf8", "-B", *self.python_args, str(self.script),
             "--root", str(self.root), "--project", self.project,
@@ -35,12 +63,20 @@ class WorkflowTests(unittest.TestCase):
                   f"stdout: {result.stdout}\nstderr: {result.stderr}")
         if reject:
             self.assertNotEqual(result.returncode, 0, detail)
-            return
-        self.assertEqual(result.returncode, 0, detail)
+            # Only deliberately malformed argument lists may fail in argparse.
+            if invalid_option and result.returncode == 2:
+                self.assertIn(invalid_option, result.stderr.strip().split("\n")[-1], detail)
+                return
+        else:
+            self.assertEqual(result.returncode, 0, detail)
         try:
             data = json.loads(result.stdout)
         except json.JSONDecodeError as exc:
             self.fail(f"{exc}\n{detail}")
+        if reject:
+            self.assertIsInstance(data, dict, detail)
+            self.assertTrue(data.get("error"), detail)
+            return data["error"]
         if not snapshot:
             return data
         self.assertIsInstance(data, dict, detail)
@@ -62,10 +98,12 @@ class WorkflowTests(unittest.TestCase):
         self.last = self.cli(*args, rev=rev)
         self.assertGreater(self.last["rev"], rev, args)
 
-    def add(self, task_id, *after):
+    def add(self, task_id, *after, review=None):
         deps = ("--after", *after) if after else ()
-        self.write("add", task_id, f"任务 {task_id}", "--accept", "可复现", *deps)
+        level = ("--review", review) if review else ()
+        self.write("add", task_id, f"任务 {task_id}", "--accept", "可复现", *deps, *level)
         self.assertEqual(self.last["tasks"][task_id]["state"], "pending")
+        self.assertEqual(self.last["tasks"][task_id]["review"], review or "light")
 
     @staticmethod
     def states(data):
@@ -82,21 +120,55 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(actual["rev"], expected["rev"])
         self.assertEqual(actual["status"], expected["status"])
         self.assertEqual(self.states(actual), self.states(expected))
+        for field in ("tasks", "readers", "audience", "lessons"):
+            self.assertEqual(actual[field], expected[field], field)
         return actual
 
-    def reject(self, *args):
-        self.cli(*args, rev=self.last["rev"], reject=True)
+    def reject(self, *args, invalid_option=None):
+        error = self.cli(*args, rev=self.last["rev"], reject=True, invalid_option=invalid_option)
         self.check_stored()
+        return error
+
+    def submit_for_review(self, task_id, result="样本统计表"):
+        self.write("dispatch", task_id)
+        self.write("submit", task_id, result)
+        self.assertEqual(self.last["tasks"][task_id]["state"], "review")
 
     def approve(self, task_id):
         self.write("submit", task_id, "产出文件")
         self.assertEqual(self.last["tasks"][task_id]["state"], "review")
-        self.write("pass", task_id, "独立复核通过")
+        self.write("pass", task_id, "独立复核通过", "--human", HUMAN)
         self.assertEqual(self.last["tasks"][task_id]["state"], "passed")
 
-    def watch_task(self):
+    def start_reader(self, thread, task=None, *, lease=None):
+        target = ("--task", task) if task else ()
+        brief = self.cli("reader-brief", *target, snapshot=False)
+        self.assertTrue(brief)
+        self.check_stored()
+        auth = ("--lease", lease) if lease else ()
+        self.write(*auth, "reader-start", thread, *target)
+        self.assertIn(thread, self.last["readers"])
+        return brief
+
+    def finish(self, detail, *, lease=None):
+        self.start_reader("final-reader", lease=lease)
+        auth = ("--lease", lease) if lease else ()
+        self.write(*auth, "finish", detail, *reader_evidence("final-reader"))
+        self.assertEqual(self.last["readers"], {})
+
+    def reject_early_finish(self, detail):
+        # Final readers cannot register yet. Verify the task-state error specifically.
+        error = self.reject("finish", detail, *reader_evidence(f"early-{self.last['rev']}"))
+        self.assertIn("all tasks must pass", error)
+
+    def check_review_history(self):
+        event, = self.cli("history", "--limit", "1", snapshot=False)
+        self.assertEqual(event["checks"], list(CHECKS))
+        self.assertEqual(event["retell"], list(RETELL))
+
+    def watch_task(self, *, review=None):
         self.start()
-        self.add("A")
+        self.add("A", review=review)
         key = self.cli("watch-plan", snapshot=False)["key"]
         self.write("watch-on", "test-job", key)
         return key
@@ -168,9 +240,9 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.assertNotEqual(first, second)
         self.reject("--lease", first, "submit", "A", "旧执行者迟交的结果")
         self.write("--lease", second, "submit", "A", "报告及复查步骤")
-        self.write("--lease", second, "pass", "A", "复核通过")
+        self.write("--lease", second, "pass", "A", "复核通过", "--human", HUMAN)
         self.assertEqual(self.last["next"]["action"], "verify_final")
-        self.write("--lease", second, "finish", "终验通过")
+        self.finish("终验通过", lease=second)
         self.expect("done", A="passed")
         self.check_stopped(key)
 
@@ -210,6 +282,27 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.reject("--lease", old, "release")
         self.write("--lease", self.last["lease"], "dispatch", "A")
         self.expect(A="running")
+
+    def test_missing_or_expired_lease_cannot_consume_a_reader(self):
+        key = self.watch_task(review="full")
+        self.submit_for_review("A")
+        self.write("wake", key)
+        old = self.last["lease"]
+        self.reject("reader-start", "no-lease", "--task", "A")
+        self.start_reader("leased-reader", "A", lease=old)
+        approval = ("pass", "A", "复算一致", *reader_evidence("leased-reader"),
+                    "--lesson", "先说明如何划分统计周期")
+        self.reject(*approval)
+        self.advance_one_day()
+        self.reject("--lease", old, *approval)
+        self.write("wake", key)
+        current = self.last["lease"]
+        self.assertNotEqual(current, old)
+        self.reject("--lease", old, "reader-stop", "leased-reader", "旧执行者尝试中止")
+        self.reject("--lease", old, *approval)
+        self.write("--lease", current, *approval)
+        self.expect(A="passed")
+        self.assertEqual(self.last["readers"], {})
 
     def test_reschedule_keeps_cooldown_and_rejects_old_callbacks(self):
         key = self.watch_task()
@@ -270,7 +363,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.write("dispatch")
         self.expect(A="passed", B="running")
         self.approve("B")
-        self.write("finish", "已复算并核对完整报告")
+        self.finish("已复算并核对完整报告")
         self.expect("done", A="passed", B="passed")
         self.check_stored()
 
@@ -287,7 +380,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.write("resume")
         self.expect(A="review", B="pending")
         self.check_stored()
-        self.write("pass", "A", "已复查")
+        self.write("pass", "A", "已复查", "--human", HUMAN)
         self.write("dispatch", "B")
         self.expect(A="passed", B="running")
 
@@ -307,15 +400,309 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
     def test_no_early_approval_or_finish(self):
         self.start()
         self.add("A")
-        self.reject("finish", "尚未派单")
+        self.reject_early_finish("尚未派单")
         self.write("dispatch", "A")
-        self.reject("pass", "A", "尚未提交")
-        self.reject("finish", "仍在执行")
+        error = self.reject("pass", "A", "尚未提交", "--human", HUMAN)
+        self.assertIn("running", error)
+        self.reject_early_finish("仍在执行")
         self.write("submit", "A", "初稿")
-        self.reject("finish", "仍待审核")
-        self.write("pass", "A", "审核通过")
-        self.write("finish", "总验收通过")
+        self.reject("reader-start", "premature-final")
+        self.reject_early_finish("仍待审核")
+        self.write("pass", "A", "审核通过", "--human", HUMAN)
+        self.finish("总验收通过")
         self.expect("done", A="passed")
+
+    def use_v11_snapshot(self):
+        # Only the legacy fixture touches SQLite, in this test's temporary root.
+        legacy = {key: self.last[key] for key in (
+            "project", "goal", "accept", "constraints", "version", "rev", "status",
+            "round", "parallel", "retries", "handoff", "updated",
+        )}
+        legacy["tasks"] = {}
+        for key, task in self.last["tasks"].items():
+            legacy["tasks"][key] = {k: v for k, v in task.items() if k != "review"}
+        store = self.root / ".team-lead" / "state.sqlite3"
+        with closing(sqlite3.connect(store)) as db, db:
+            updated = db.execute("UPDATE projects SET state=? WHERE name=?",
+                                 (json.dumps(legacy), self.project))
+            self.assertEqual(updated.rowcount, 1)
+
+    def test_new_and_v11_projects_default_to_light_review(self):
+        for project in ("new", "legacy"):
+            with self.subTest(project=project):
+                self.project = project
+                self.start()
+                self.add("A")
+                if project == "legacy":
+                    self.use_v11_snapshot()
+                stored = self.check_stored()
+                self.assertEqual(stored["tasks"]["A"]["review"], "light")
+                self.submit_for_review("A")
+                self.reject("pass", "A", "总数已复算")
+                self.reject("pass", "A", "总数已复算", "--human", " ", invalid_option="--human")
+                self.write("pass", "A", "总数已复算", "--human", HUMAN)
+                self.expect(A="passed")
+
+    def test_machine_intermediate_does_not_waive_final_reader(self):
+        self.start()
+        self.add("A", review="machine")
+        self.submit_for_review("A", "仅供汇总脚本读取的 samples.json")
+        self.write("pass", "A", "已校验 JSON 结构及记录总数")
+        self.expect(A="passed")
+        final = ("finish", "已核对汇总报告与输入文件")
+        self.reject(*final)
+        self.reject(*final, "--human", HUMAN)
+        self.reject(*final, *reader_evidence("unregistered"))
+        self.start_reader("summary-reader")
+        self.reject(*final, "--reader", "summary-reader", "--checks", *CHECKS)
+        self.reject(*final, "--reader", "summary-reader", "--retell", *RETELL)
+        self.write(*final, *reader_evidence("summary-reader"))
+        self.expect("done", A="passed")
+        self.assertEqual(self.last["readers"], {})
+        self.check_review_history()
+
+    def test_full_requires_all_checks_and_an_independent_retelling(self):
+        self.start()
+        self.add("A")
+        self.write("replan", "A", "改为对外发布，增加独立阅读", "--review", "full")
+        self.assertEqual(self.last["tasks"]["A"]["review"], "full")
+        self.write("dispatch", "A")
+        self.write("assign", "A", "author")
+        self.write("submit", "A", "对外报告")
+        approval = ("pass", "A", "分组统计与总数相符")
+        self.reject(*approval)
+        self.reject(*approval, "--human", HUMAN)
+        self.reject(*approval, *reader_evidence("unregistered"))
+        self.reject("reader-start", "author", "--task", "A")
+        self.start_reader("reader-A", "A")
+        self.reject(*approval, *reader_evidence("other-reader"))
+        self.reject(*approval, "--checks", *CHECKS, "--retell", *RETELL)
+        self.reject(*approval, "--reader", "reader-A", "--checks", *CHECKS)
+        self.reject(*approval, "--reader", "reader-A", "--retell", *RETELL)
+        for option, checks, retell in (
+            ("--checks", CHECKS[:-1], RETELL),
+            ("--checks", (*CHECKS[:-1], " "), RETELL),
+            ("--retell", CHECKS, RETELL[:-1]),
+            ("--retell", CHECKS, (*RETELL[:-1], " ")),
+        ):
+            with self.subTest(option=option, checks=checks, retell=retell):
+                self.reject(*approval, *reader_evidence("reader-A", checks, retell),
+                            invalid_option=option)
+        self.write(*approval, *reader_evidence("reader-A"))
+        self.expect(A="passed")
+        self.assertEqual(self.last["readers"], {})
+        self.check_review_history()
+        self.reject("reader-start", "reader-A")
+
+    def test_reader_slots_task_binding_stop_and_fail(self):
+        self.start("--parallel", "1")
+        self.add("A", review="full")
+        self.add("B", review="full")
+        self.add("C")
+        self.submit_for_review("A")
+        self.write("dispatch", "B")
+        self.reject("reader-start", "no-slot", "--task", "A")
+        self.write("submit", "B", "另一份报告")
+        self.start_reader("interrupted", "A")
+        self.reject("reader-start", "also-full", "--task", "B")
+        self.reject("dispatch", "C")
+        self.reject("pass", "B", "已复算", *reader_evidence("interrupted"))
+        self.write("reader-stop", "interrupted", "读者未返回，已确认中止")
+        self.assertEqual(self.last["readers"], {})
+        self.reject("reader-start", "interrupted", "--task", "A")
+        self.start_reader("reader-B", "B")
+        self.write("fail", "B", "补充跨周规则后请新读者复述", *reader_evidence("reader-B"))
+        self.assertEqual(self.last["readers"], {})
+        self.expect(A="review", B="pending", C="pending")
+        self.write("dispatch", "C")
+        self.expect(A="review", B="pending", C="running")
+
+    def test_full_task_can_fail_on_technical_evidence_alone(self):
+        self.start()
+        self.add("A", review="full")
+        self.submit_for_review("A")
+        feedback = "分组和与总数不符，修正重复计数后重新加总"
+        self.write("fail", "A", feedback)
+        self.expect(A="pending")
+        self.assertIn(feedback, json.dumps(self.check_stored()["tasks"]["A"], ensure_ascii=False))
+
+    def test_task_and_final_reader_briefs_hide_answers_and_feedback(self):
+        self.start("--audience", "beginner", "--background", "首次接触样本统计",
+                   "--scenario", "在周会前查看报表", "--preferences", "偏好紫色柱状图",
+                   "--constraints", "内部约束只统计直营店")
+        self.assertEqual(self.last["audience"]["mode"], "beginner")
+        self.assertEqual(self.last["audience"]["preferences"], "偏好紫色柱状图")
+        self.add("A")
+        self.add("B", "A", review="full")
+        self.submit_for_review("A")
+        self.write("pass", "A", "已核对门店清单", "--human", HUMAN)
+        self.submit_for_review("B")
+        self.write("fail", "B", "补上分母再复测", "--human", "误把占比看成总数",
+                   "--lesson", "百分比旁写明基数")
+        self.submit_for_review("B", "修订稿及内部核算过程")
+        task_brief = self.start_reader("report-reader", "B")
+        self.write("pass", "B", "已核对分母", *reader_evidence("report-reader"))
+        final_brief = self.start_reader("integrated-reader")
+        for scope, brief in (("task", task_brief), ("final", final_brief)):
+            with self.subTest(scope=scope):
+                text = json.dumps(brief, ensure_ascii=False)
+                self.assertIn("首次接触样本统计", text)
+                self.assertIn("在周会前查看报表", text)
+                for private in ("交付报告", "全部复核通过", "内部约束只统计直营店", "可复现",
+                                "偏好紫色柱状图", "已核对门店清单", HUMAN, "补上分母再复测",
+                                "误把占比看成总数", "百分比旁写明基数", "修订稿及内部核算过程",
+                                "已核对分母", *CHECKS, *RETELL):
+                    self.assertNotIn(private, text)
+
+    def test_audience_and_lessons_survive_new_processes_and_wake(self):
+        key = self.watch_task()
+        self.write("audience", "周会改由管理层决策", "--audience", "decision-maker",
+                   "--background", "熟悉业务指标", "--scenario", "晨会决定是否补采",
+                   "--preferences", "先给结论和风险")
+        lessons = ["在摘要里写清数据范围", "给出可直接复算的例子", "写明补采门槛"]
+        self.submit_for_review("A")
+        self.write("fail", "A", "补充时间范围后复读", "--human", "读者不清楚数据覆盖哪一周",
+                   "--lesson", lessons[0])
+        self.submit_for_review("A")
+        self.write("pass", "A", "周次和总数已核对", "--human", HUMAN, "--lesson", lessons[1])
+        self.write("reject-final", "A", "补上决策条件后复核", "--human", "无法判断是否补采",
+                   "--lesson", lessons[2])
+        stored = self.cli("status")
+        compact = self.cli("--compact", "status")
+        self.write("wake", key)
+        self.assertEqual(self.last["wake"], "acquired")
+        for state in (stored, compact, self.last):
+            audience = state["audience"]
+            self.assertEqual(audience["mode"], "decision-maker")
+            self.assertEqual(audience["background"], "熟悉业务指标")
+            self.assertEqual(audience["scenario"], "晨会决定是否补采")
+            self.assertEqual(audience["preferences"], "先给结论和风险")
+            self.assertEqual(state["lessons"], lessons)
+
+    def test_audience_change_invalidates_light_and_full_approvals(self):
+        self.start("--audience", "engineer")
+        self.add("A")
+        self.add("B", review="full")
+        self.write("dispatch", "A")
+        self.approve("A")
+        self.submit_for_review("B")
+        self.start_reader("engineer-reader", "B")
+        self.write("pass", "B", "数据已复算", *reader_evidence("engineer-reader"))
+        self.expect(A="passed", B="passed")
+        self.write("audience", "改供第一次使用的读者阅读", "--audience", "beginner")
+        stored = self.check_stored()
+        self.assertEqual(stored["audience"]["mode"], "beginner")
+        for task in ("A", "B"):
+            self.assertNotEqual(stored["tasks"][task]["state"], "passed")
+        self.reject_early_finish("沿用工程师的阅读结论")
+
+    def test_reject_final_resets_descendants_and_enforces_retry_limit(self):
+        self.start("--retries", "1")
+        self.add("A")
+        self.add("B", "A")
+        self.add("C", "B")
+        self.add("D")
+        for task in ("A", "B", "C", "D"):
+            self.write("dispatch", task)
+            self.approve(task)
+        self.write("reject-final", "A", "源表有重复行，去重后复算总数")
+        self.expect(A="pending", B="pending", C="pending", D="passed")
+        self.reject("dispatch", "B")
+        self.reject("reject-final", "D", "尚未回到终验阶段")
+        for task in ("A", "B", "C"):
+            self.write("dispatch", task)
+            self.approve(task)
+        self.start_reader("retry-reader")
+        self.reject("reject-final", "unknown", "无效的退回目标", *reader_evidence("retry-reader"),
+                    "--lesson", "无效退回不能留下经验")
+        self.write("reject-final", "A", "补充跨周归属说明后重新核算",
+                   *reader_evidence("retry-reader"), "--lesson", "明确跨周归属")
+        self.expect(A="blocked", B="pending", C="pending", D="passed")
+        self.assertEqual(self.last["readers"], {})
+        self.assertEqual(self.last["lessons"], ["明确跨周归属"])
+        self.reject("recover", "A", "试图绕过终验返工上限")
+        self.reject("dispatch", "A")
+        self.reject_early_finish("目标仍阻塞")
+
+    def test_finished_project_is_read_only(self):
+        self.start()
+        self.add("A")
+        self.write("dispatch", "A")
+        self.approve("A")
+        self.finish("核对整合报告及复算结果")
+        self.expect("done", A="passed")
+        before = self.check_stored()
+        history = self.cli("history", snapshot=False)
+        for command in (
+            ("note", "更新交接"),
+            ("add", "B", "新任务", "--accept", "可复算"),
+            ("replan", "A", "改为完整审核", "--review", "full"),
+            ("audience", "交付对象变化", "--audience", "researcher"),
+            ("reader-start", "late-reader"),
+            ("reject-final", "A", "修订后复测"),
+        ):
+            with self.subTest(command=command[0]):
+                self.reject(*command)
+        self.assertEqual(self.cli("status"), before)
+        self.assertEqual(self.cli("history", snapshot=False), history)
+
+    def test_retry_brief_transfers_reader_findings_and_blocks_previous_workers(self):
+        self.start("--audience", "beginner", "--scenario", "复查周报")
+        self.add("A", review="full")
+        self.add("B", review="machine")
+        self.write("dispatch", "A")
+        self.write("assign", "A", "editor-1")
+        self.write("submit", "A", "初稿")
+        self.start_reader("reader-1", "A")
+        self.reject("replan", "A", "读者仍在核对")
+        self.reject("reader-start", "duplicate", "--task", "A")
+        self.reject("fail", "A", "未核对复述")
+        self.reject("audience", "读者仍在核对", "--audience", "general")
+        self.write("fail", "A", "注明跨周归属", *reader_evidence("reader-1"),
+                   "--lesson", "注明统计周期")
+        self.write("--compact", "dispatch", "A", "B")
+        brief = self.last["briefs"]["A"]
+        self.assertEqual(brief["feedback"], "注明跨周归属")
+        self.assertEqual(brief["review_feedback"]["retell"]["confusion"], RETELL[-1])
+        self.assertEqual(brief["audience"]["scenario"], "复查周报")
+        self.assertEqual(brief["lessons"], ["注明统计周期"])
+        self.assertNotIn("lessons", self.last["briefs"]["B"])
+        self.reject("assign", "A", "reader-1")
+        self.write("assign", "A", "editor-2")
+        self.write("submit", "A", "修订稿")
+        self.reject("reader-start", "editor-1", "--task", "A")
+        self.start_reader("reader-2", "A")
+        self.write("pass", "A", "复查通过", *reader_evidence("reader-2"),
+                   "--lesson", "注明统计周期")
+        self.assertEqual(self.last["lessons"], ["注明统计周期"])
+        self.assertNotIn("review_feedback", self.last["tasks"]["A"])
+        self.project = "separate"
+        self.start()
+        self.assertEqual(self.last["lessons"], [])
+        self.assertEqual(self.last["audience"]["mode"], "auto")
+
+    def test_final_reader_survives_pause_and_atomic_rollback(self):
+        self.start()
+        self.add("A")
+        self.write("dispatch")
+        self.approve("A")
+        self.start_reader("final-1")
+        self.write("pause", "等待读者复述")
+        self.reject("finish", "还在暂停", *reader_evidence("final-1"))
+        self.write("resume")
+        self.reject("reader-start", "duplicate")
+        self.reject("add", "B", "新范围", "--accept", "待验")
+        self.reject("amend", "新要求", "--accept", "不同条件")
+        self.reject("replan", "A", "改变材料")
+        self.reject("reject-final", "unknown", "无效任务", *reader_evidence("final-1"),
+                    "--lesson", "不应写入")
+        self.assertIn("final-1", self.cli("--compact", "status")["readers"])
+        self.write("finish", "复查通过", *reader_evidence("final-1"))
+        current = self.check_stored()
+        self.assertEqual(current["final_review"]["reader"], "final-1")
+        self.assertEqual(current["final_review"]["checks"]["logic"], CHECKS[1])
+        self.assertEqual(current["final_review"]["retell"]["limits"], RETELL[3])
+        self.assertEqual(current["lessons"], [])
 
     def test_all_dependencies_must_pass(self):
         self.start("--parallel", "3")
@@ -328,7 +715,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.approve("A")
         self.write("submit", "B", "待复核")
         self.reject("dispatch", "C")
-        self.write("pass", "B", "已核对")
+        self.write("pass", "B", "已核对", "--human", HUMAN)
         self.write("dispatch")
         self.expect(A="passed", B="passed", C="running")
 
@@ -362,7 +749,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         self.expect(A="blocked")
         self.check_stored()
         self.reject("dispatch", "A")
-        self.reject("finish", "仍有阻塞")
+        self.reject_early_finish("仍有阻塞")
 
     def test_project_and_root_isolation(self):
         self.start()
@@ -478,7 +865,7 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
         stored = self.check_stored()
         self.assertEqual(stored["goal"], "交付对比报告")
         self.assertEqual(stored["version"], version + 1)
-        self.reject("finish", "沿用旧目标的验收结论")
+        self.reject_early_finish("沿用旧目标的验收结论")
 
     def test_competing_dispatchers(self):
         self.start()
@@ -513,5 +900,4 @@ runpy.run_path(sys.argv.pop(1), run_name="__main__")
 
 
 if __name__ == "__main__":
-    WorkflowTests.script = Path(__file__).resolve().parents[1] / "scripts" / "lead.py"
     unittest.main()
